@@ -358,6 +358,8 @@ async function main() {
 }
 
 // Diagnostics never include response bodies, account details, keys or addresses.
-main().catch(() => {
+main().catch((error) => {
+  const line = String(error.stack).match(/access\.mjs:(\d+):/);
+  console.log("METRIC access_failure_line", Number(line?.[1] || 0));
   process.exitCode = 1;
 });

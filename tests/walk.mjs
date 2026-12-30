@@ -185,6 +185,7 @@ async function direct(path, body, token) {
 }
 async function mine() {
   const r = await direct("/rest/v1/rpc/my_notes", {});
+  if (!r.ok) metric("read_status", r.status);
   assert.equal(r.status, 200);
   return r.json();
 }
@@ -193,7 +194,11 @@ async function enter(id, signup = false, move = false) {
   await fill("alias", id);
   await fill("password", password);
   if (move) {
-    const choices = await at("input[type=checkbox]").all();
+    // The form appears before the asynchronous IndexedDB listing is complete.
+    const boxes = at("input[type=checkbox]");
+    metric("guest_initial", await boxes.count());
+    await boxes.nth(10).waitFor();
+    const choices = await boxes.all();
     assert.equal(choices.length, 11);
     for (const c of choices) await c.check();
     p.once("dialog", (d) => d.accept());
@@ -211,10 +216,13 @@ async function logout() {
 async function online() {
   metric("stage", 20);
   await enter(a, true, true);
+  metric("stage", 201);
   assert.equal((await mine()).length, 0);
+  metric("stage", 202);
   await open(0);
   const lose = async (route) => {
     const r = await route.fetch();
+    metric("intercept_status", r.status());
     assert.equal(r.status(), 200);
     await route.abort();
   };
@@ -571,6 +579,10 @@ try {
   await online();
   await expiry();
   await eventFlow();
+} catch (error) {
+  const line = String(error.stack).match(/walk\.mjs:(\d+):/);
+  metric("walk_failure_line", Number(line?.[1] || 0));
+  throw error;
 } finally {
   await ctx?.close();
   server.closeAllConnections();
