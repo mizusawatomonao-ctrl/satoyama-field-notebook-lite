@@ -1,0 +1,59 @@
+name: Lite
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main, ci-lite]
+
+permissions:
+  contents: read
+
+jobs:
+  integrity:
+    if: >-
+      github.repository == 'mizusawatomonao-ctrl/satoyama-field-notebook-lite' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      ((github.head_ref == 'ci-lite' && github.base_ref == 'main') ||
+       (github.head_ref == 'field-lite' && github.base_ref == 'ci-lite'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: python3 -I ci/verify.py --pr
+      - run: bash -n ci/full.sh && node --check ci/relay.mjs
+
+  full:
+    needs: integrity
+    if: needs.integrity.result == 'success' && github.head_ref == 'field-lite' && github.base_ref == 'ci-lite'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash ci/full.sh
+
+  gate:
+    if: >-
+      always() &&
+      github.repository == 'mizusawatomonao-ctrl/satoyama-field-notebook-lite' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      ((github.head_ref == 'ci-lite' && github.base_ref == 'main') ||
+       (github.head_ref == 'field-lite' && github.base_ref == 'ci-lite'))
+    needs: [integrity, full]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - env:
+          INTEGRITY: ${{ needs.integrity.result }}
+          FULL: ${{ needs.full.result }}
+        run: |
+          test "$INTEGRITY" = success
+          case "$GITHUB_HEAD_REF/$GITHUB_BASE_REF/$FULL" in
+            ci-lite/main/skipped|field-lite/ci-lite/success) exit 0 ;;
+            *) exit 1 ;;
+          esac
