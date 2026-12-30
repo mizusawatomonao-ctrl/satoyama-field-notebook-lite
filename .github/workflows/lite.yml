@@ -1,0 +1,90 @@
+name: Lite
+on:
+  pull_request:
+    branches: [ci-lite, main]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  integrity:
+    if: >-
+      github.repository_id == '1517392101' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.id == github.event.repository.id))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      scope: ${{ steps.review.outputs.scope }}
+      receipt: ${{ steps.review.outputs.receipt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: review
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        shell: bash
+        run: |
+          [[ "$BASE" =~ ^[a-f0-9]{40}$ ]]
+          if [[ "$BASE" != 279008db1a2a721b1bf471e53c4771c3342f6225 ]]; then
+            git --no-replace-objects show "$BASE:ci/verify.py" | python3 -I - --prior
+          fi
+          echo 'ec50f31614656fb4f081dc7915d28805c21aeba663bb5251f1e0cf3a8f6fb5b5  ci/verify.py' | sha256sum --check --status
+          bash -n ci/full.sh
+          node --check ci/relay.mjs
+          python3 -I ci/verify.py integrity
+
+  full:
+    needs: integrity
+    if: needs.integrity.result == 'success' && needs.integrity.outputs.scope == 'app'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      receipt: ${{ steps.test.outputs.receipt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: test
+        env:
+          REVIEW: ${{ needs.integrity.outputs.receipt }}
+        run: |
+          echo 'ec50f31614656fb4f081dc7915d28805c21aeba663bb5251f1e0cf3a8f6fb5b5  ci/verify.py' | sha256sum --check --status
+          python3 -I ci/verify.py full
+
+  gate:
+    if: always()
+    needs: [integrity, full]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULT: ${{ needs.integrity.result }}
+        run: |
+          if [[ "$RESULT" != success ]]; then
+            echo 'Rejected: integrity-required'
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - env:
+          REVIEW_RESULT: ${{ needs.integrity.result }}
+          REVIEW: ${{ needs.integrity.outputs.receipt }}
+          SCOPE: ${{ needs.integrity.outputs.scope }}
+          FULL_RESULT: ${{ needs.full.result }}
+          FULL: ${{ needs.full.outputs.receipt }}
+        run: |
+          echo 'ec50f31614656fb4f081dc7915d28805c21aeba663bb5251f1e0cf3a8f6fb5b5  ci/verify.py' | sha256sum --check --status
+          python3 -I ci/verify.py gate
