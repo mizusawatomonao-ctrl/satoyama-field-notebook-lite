@@ -56,9 +56,11 @@ DEVICE = {'app/device.ts', 'app/device.html', 'app/device-sw.js', STATIC, 'tests
 ORDER = (WF, SELF, DRIVER, RELAY)
 NEXT = ''
 PUBLISHED = '2e3aac036dc10c80540b6ee56fb92f34c34f2796'
+CHECKPOINT = 'ec9e54cb2788ab637cc9ea23758ceea51e8b89d8'
 FIELD = 'a5020260cf652f8f8c2365bfea102a050885b117'
 # Tree IDs bind every intermediate path, mode and blob to its reviewed version.
 ANCHORS = {
+    CHECKPOINT: '91a710890282b5e13b65ae68a95da0441a651812',
     ROOT: '1d4069d533048a11bceff8ba61a8ee48da2efde5',
     REVIEWED: '34f7f626eb4824293ddc69ebd83d595d23191697',
     PUBLISHED: '207078f4fdb0c5200fa38879d805142153926528',
@@ -337,7 +339,7 @@ def classify(ci, event, env, snapshot, read):
     require(refs['HEAD'] == sha, 'checkout-target')
     require(refs[h] == head, 'head-ref')
     require(not parents[ROOT] and parents[REVIEWED] == [ROOT] and
-            parents[PUBLISHED] == [REVIEWED], 'bootstrap-parents')
+            parents[PUBLISHED] == [REVIEWED] and parents[CHECKPOINT] == [PUBLISHED], 'bootstrap-parents')
     require(all(trees[k] == v for k, v in ANCHORS.items()), 'bootstrap-trees')
     require(sha != before and head != before and before in history(parents, head), 'stale-base')
     require(oid(trees[sha]) == trees[head] and trees[before] != trees[sha], 'merge-tree')
@@ -356,7 +358,7 @@ def classify(ci, event, env, snapshot, read):
             require(len(parents[sha]) == 2 and trees[sha] == trees[parents[sha][1]], 'push-merge')
 
     def primer(commit):
-        return parents[commit] == [PUBLISHED] and parents[PUBLISHED] == [REVIEWED]
+        return parents[commit] == [CHECKPOINT]
 
     def first_main(commit):
         pair = parents[commit]
@@ -446,14 +448,15 @@ def inspect(event, env):
     # also bind the modes and exact contents, including the original README.
     reviewed = manifest(ROOT)
     require(reviewed == README, 'root-manifest')
-    for key, paths in [(REVIEWED, set(ORDER)), (PUBLISHED, {WF, SELF, DRIVER})]:
+    for key, paths in [(REVIEWED, set(ORDER)), (PUBLISHED, {WF, SELF, DRIVER}),
+                       (CHECKPOINT, {WF, SELF, DRIVER})]:
         current = manifest(key)
         require(set(current) == README.keys() | set(ORDER) and current[RELAY] == BRIDGE and
                 changed(reviewed, current) == paths, 'bootstrap-manifest')
         reviewed = current
     old, new = manifest(before), manifest(sha)
     if before == ROOT:
-        require(changed(reviewed, new) == {WF, SELF, DRIVER}, 'bootstrap-delta')
+        require(changed(reviewed, new) == {WF, SELF}, 'bootstrap-delta')
     diff = set(git('diff', '--name-only', '--no-renames', '-z', before, sha, '--').split('\0')[:-1])
     require(not git('status', '--porcelain', '--untracked-files=all', '--ignored'), 'workspace-status')
     require(all(not Path(p).is_symlink() and not Path(p).stat().st_mode & 0o111 and
@@ -480,7 +483,7 @@ def gate(scope, review, full, env):
 
 def hosted(job, ci):
     env = os.environ
-    require(env['GITHUB_ACTIONS'] == 'true' and env['RUNNER_ENVIRONMENT'] == 'github-hosted' and
+    require(env.get('GITHUB_ACTIONS') == 'true' and env['RUNNER_ENVIRONMENT'] == 'github-hosted' and
             env['RUNNER_OS'] == 'Linux' and env['GITHUB_JOB'] == ('integrity' if job == '--prior' else job), 'runner')
     event = json.loads(Path(env['GITHUB_EVENT_PATH']).read_text())
     require(env['GITHUB_SERVER_URL'] == 'https://github.com' and env['GITHUB_WORKFLOW'] == 'Lite', 'provider')
@@ -506,6 +509,11 @@ def hosted(job, ci):
 
 def fixtures(data, ci):
     # Exercise the same decision functions with in-memory graphs, never hosted flags.
+    # Verify diagnostic calls even in branches not entered by local fixtures.
+    for call in ast.walk(ast.parse(data[SELF])):
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == 'require':
+            require(len(call.args) == 2 and not call.keywords and isinstance(call.args[1], ast.Constant)
+                    and isinstance(call.args[1].value, str), 'diagnostic-contract')
     rejected = 0
 
     def deny(fn, *args):
@@ -535,7 +543,8 @@ def fixtures(data, ci):
 
     c, m, f, q, r, s, a, h, z = [str(i) * 40 for i in range(1, 10)]
     f = FIELD
-    parents = {ROOT: [], REVIEWED: [ROOT], PUBLISHED: [REVIEWED], c: [PUBLISHED], m: [ROOT, c],
+    parents = {ROOT: [], REVIEWED: [ROOT], PUBLISHED: [REVIEWED],
+               CHECKPOINT: [PUBLISHED], c: [CHECKPOINT], m: [ROOT, c],
                f: [REVIEWED], q: [f, c], r: [c, q], s: [q, m], a: [m, s], h: [a], z: [a, h]}
     trees = {k: blob(k.encode()) for k in parents}
     trees.update(ANCHORS)
@@ -598,7 +607,7 @@ def fixtures(data, ci):
             altered[i][k] = value
             deny(classify, ci, event, env, altered, None)
         deny(classify, ci, event, env, (*snapshot[:-1], set()), None)
-        for commit, links in [(PUBLISHED, [ROOT]), (c, [REVIEWED]), (c, [PUBLISHED, f])]:
+        for commit, links in [(PUBLISHED, [ROOT]), (CHECKPOINT, [REVIEWED]), (c, [PUBLISHED]), (c, [CHECKPOINT, f])]:
             altered = deepcopy(snapshot)
             altered[0][commit] = links
             deny(classify, ci, event, env, altered, None)
@@ -720,7 +729,7 @@ def main():
         application(ci, {}, {**ci, **files}, lambda p: Path(p).read_bytes())
         print('Application files accepted')
     elif args:
-        require(len(args) == 1 and args[0] in ('integrity', 'full', 'gate'))
+        require(len(args) == 1 and args[0] in ('integrity', 'full', 'gate'), 'job-name')
         hosted(args[0], ci)
 
 
