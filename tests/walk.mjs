@@ -16,6 +16,24 @@ const server = start(),
   home = await mkdtemp(join(tmpdir(), "forest-"));
 const base = "http://127.0.0.1:57490";
 let ctx, p;
+// With only a loopback interface Chromium reports offline even when the
+// local API is reachable. Set a connected test page explicitly before use.
+async function connectedPage() {
+  const initial = await p.evaluate(() => navigator.onLine);
+  metric("initial_online", Number(initial));
+  if (!initial) {
+    const session = await ctx.newCDPSession(p);
+    await session.send("Network.enable");
+    await session.send("Network.emulateNetworkConditions", {
+      offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1,
+    });
+  }
+  await p.goto(base);
+  assert.equal(await p.evaluate(() => navigator.onLine), true);
+  const status = await p.evaluate(async () => (await fetch("/client", {cache: "no-store"})).status);
+  assert.equal(status, 200);
+  metric("loopback_status", status);
+}
 async function launch(offline = false, offset = 0) {
   ctx = await chromium.launchPersistentContext(home, {
     headless: true,
@@ -31,7 +49,12 @@ async function launch(offline = false, offset = 0) {
     process.exitCode = 1;
   });
   if (offset) await p.clock.setFixedTime(new Date(Date.now() + offset));
-  await p.goto(base);
+  if (offline) {
+    await p.goto(base);
+    assert.equal(await p.evaluate(() => navigator.onLine), false);
+  } else {
+    await connectedPage();
+  }
   await see("圏外準備済");
 }
 const at = (sel) => p.locator(sel);
@@ -403,7 +426,7 @@ async function eventFlow() {
   await waiting;
   p = await ctx.newPage();
   p.setDefaultTimeout(5500);
-  await p.goto(base);
+  await connectedPage();
   await at("#photo").waitFor();
   await logout();
   release();
@@ -580,8 +603,9 @@ try {
   await expiry();
   await eventFlow();
 } catch (error) {
-  const line = String(error.stack).match(/walk\.mjs:(\d+):/);
-  metric("walk_failure_line", Number(line?.[1] || 0));
+  for (const match of String(error.stack).matchAll(/walk\.mjs:(\d+):/g)) {
+    metric("walk_failure_line", Number(match[1]));
+  }
   throw error;
 } finally {
   await ctx?.close();
