@@ -57,11 +57,13 @@ ORDER = (WF, SELF, DRIVER, RELAY)
 NEXT = ''
 PUBLISHED = '2e3aac036dc10c80540b6ee56fb92f34c34f2796'
 CHECKPOINT = 'ec9e54cb2788ab637cc9ea23758ceea51e8b89d8'
-TIP = 'fb18af898165413a4b675d1abac13a32e26091f6'
+TIP = '96327c8c6907c0d8389d167842ea429e5a9da20d'
+PREVIOUS = 'fb18af898165413a4b675d1abac13a32e26091f6'
 FIELD = 'a5020260cf652f8f8c2365bfea102a050885b117'
 # Tree IDs bind every intermediate path, mode and blob to its reviewed version.
 ANCHORS = {
-    TIP: 'f9e7b512f1b98fe4eec0cd50599a8f71f9d34c9f',
+    TIP: '7c5bfa509b06368a9ffdd65c117c41c5a3cdaced',
+    PREVIOUS: 'f9e7b512f1b98fe4eec0cd50599a8f71f9d34c9f',
     CHECKPOINT: '91a710890282b5e13b65ae68a95da0441a651812',
     ROOT: '1d4069d533048a11bceff8ba61a8ee48da2efde5',
     REVIEWED: '34f7f626eb4824293ddc69ebd83d595d23191697',
@@ -256,13 +258,30 @@ def preserve(left, right):
                     require(type(rules[name.id]) is dict, 'rule-map')
                     item.value = ast.Dict(keys=[], values=[])
         require(set(rules) == {'TEST_UPDATES', 'EXTRA_PINS'}, 'rule-set')
-        return ast.dump(module), rules
+        # The trusted base may extend an existing consistency check to
+        # every PR action carrying that field. Compare the whole remaining
+        # AST, including the guarded body. No replacement code is executed.
+        coverage = set()
+        for fn, field in (('parse', 'after'), ('classify', 'before')):
+            present = ast.parse(f"{field!r} in event", mode='eval').body
+            narrow = ast.parse(f"event['action'] == 'synchronize' and {field!r} in event",
+                               mode='eval').body
+            matches = [node for func in module.body if isinstance(func, ast.FunctionDef)
+                       and func.name == fn for node in ast.walk(func)
+                       if isinstance(node, ast.If) and not node.orelse
+                       and ast.dump(node.test) in (ast.dump(narrow), ast.dump(present))]
+            require(len(matches) == 1, 'notification-site')
+            if ast.dump(matches[0].test) == ast.dump(present):
+                coverage.add(field)
+            matches[0].test = present
+        return ast.dump(module), rules, coverage
 
     before, prior_checks = split_checks(left[0])
     after, next_checks = split_checks(right[0])
     require(next_checks[:len(prior_checks)] == prior_checks, 'retained-logic')
-    old_code, old_rules = policy(before)
-    code, rules = policy(after)
+    old_code, old_rules, covered = policy(before)
+    code, rules, proposed = policy(after)
+    require(covered <= proposed, 'notification-regression')
     require(old_code == code, 'verifier-logic')
     for name, previous in old_rules.items():
         require(all(rules[name].get(k) == v for k, v in previous.items()), 'retained-check')
@@ -389,7 +408,7 @@ def classify(ci, event, env, snapshot, read):
     require(refs[h] == head, 'head-ref')
     require(not parents[ROOT] and parents[REVIEWED] == [ROOT] and
             parents[PUBLISHED] == [REVIEWED] and parents[CHECKPOINT] == [PUBLISHED] and
-            parents[TIP] == [CHECKPOINT], 'bootstrap-parents')
+            parents[PREVIOUS] == [CHECKPOINT] and parents[TIP] == [PREVIOUS], 'bootstrap-parents')
     require(all(trees[k] == v for k, v in ANCHORS.items()), 'bootstrap-trees')
     require(sha != before and head != before and before in history(parents, head), 'stale-base')
     require(oid(trees[sha]) == trees[head] and trees[before] != trees[sha], 'merge-tree')
@@ -466,7 +485,10 @@ def classify(ci, event, env, snapshot, read):
                 files = manifest(commit)
                 delta = changed(previous, files)
                 require(delta and not delta.intersection(ORDER), 'intermediate-ci')
-                require(all(files.get(p) == new.get(p) for p in delta), 'intermediate-content')
+                # Ordinary app sources may be revised repeatedly. Each
+                # step still has to pass the complete application contract.
+                require(all(files.get(p) == new.get(p) or
+                            (p in diff and p.startswith('app/')) for p in delta), 'intermediate-content')
                 require(not delta & SUITES.keys() & previous.keys(), 'intermediate-suite')
                 require(bool(delta & DOCUMENTS) == bool(diff & DOCUMENTS), 'mixed-history')
                 application(ci, previous, files, lambda p: read_blob(files[p]))
@@ -513,7 +535,7 @@ def inspect(event, env):
     reviewed = manifest(ROOT)
     require(reviewed == README, 'root-manifest')
     for key, paths in [(REVIEWED, set(ORDER)), (PUBLISHED, {WF, SELF, DRIVER}),
-                       (CHECKPOINT, {WF, SELF, DRIVER}), (TIP, {WF, SELF})]:
+                       (CHECKPOINT, {WF, SELF, DRIVER}), (PREVIOUS, {WF, SELF}), (TIP, {WF, SELF})]:
         current = manifest(key)
         require(set(current) == README.keys() | set(ORDER) and current[RELAY] == BRIDGE and
                 changed(reviewed, current) == paths, 'bootstrap-manifest')
@@ -648,7 +670,8 @@ def fixtures(data, ci):
     c, m, f, q, r, s, a, h, z = [str(i) * 40 for i in range(1, 10)]
     f = FIELD
     parents = {ROOT: [], REVIEWED: [ROOT], PUBLISHED: [REVIEWED],
-               CHECKPOINT: [PUBLISHED], TIP: [CHECKPOINT], c: [TIP], m: [ROOT, c],
+               CHECKPOINT: [PUBLISHED], PREVIOUS: [CHECKPOINT], TIP: [PREVIOUS],
+               c: [TIP], m: [ROOT, c],
                f: [REVIEWED], q: [f, c], r: [c, q], s: [q, m], a: [m, s], h: [a], z: [a, h]}
     trees = {k: blob(k.encode()) for k in parents}
     trees.update(ANCHORS)
@@ -719,7 +742,8 @@ def fixtures(data, ci):
             altered[i][k] = value
             deny(classify, ci, event, env, altered, None)
         deny(classify, ci, event, env, (*snapshot[:-1], set()), None)
-        for commit, links in [(PUBLISHED, [ROOT]), (CHECKPOINT, [REVIEWED]), (TIP, [PUBLISHED]),
+        for commit, links in [(PUBLISHED, [ROOT]), (CHECKPOINT, [REVIEWED]), (PREVIOUS, [PUBLISHED]),
+                              (TIP, [CHECKPOINT]),
                               (c, [CHECKPOINT]), (c, [TIP, f])]:
             altered = deepcopy(snapshot)
             altered[0][commit] = links
