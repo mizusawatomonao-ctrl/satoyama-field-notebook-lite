@@ -5,28 +5,55 @@ stage=prepare
 trap 'printf "Failed phase %s (line %s)\n" "$stage" "$LINENO" >&2' ERR
 phase() { stage=$1; printf "Phase %s at %ss\n" "$stage" "$SECONDS"; }
 
+# Require exit success (pipefail) and the fixed end markers. Only numeric
+# contract metrics may reach logs. Never forward raw tool or test output.
+complete() {
+  LC_ALL=C awk -v required="$*" '
+    BEGIN { count = split(required, keys, /[|]/) }
+    { for (i = 1; i <= count; ++i) if ($0 == keys[i]) seen[i] = 1 }
+    /^METRIC [a-z_]{1,32} [0-9]{1,13}$/ { print }
+    END { for (i = 1; i <= count; ++i) if (!seen[i]) exit 1 }'
+}
+
 # Copy before starting any services. No .git, runner files or CLI state.
 root=$(mktemp -d)
 mkdir "$root/work" "$root/bridge"
-git archive HEAD -- . ':(exclude).github' ':(exclude)ci' | tar xf - -C "$root/work"
+# Keep documentation out of the build, scripts and test containers.
+git archive HEAD -- app tests supabase .gitignore build.mjs package-lock.json \
+  package.json server.mjs tsconfig.json | tar xf - -C "$root/work"
 cp ci/relay.mjs "$root/bridge"
 image=mcr.microsoft.com/playwright:v1.56.1-noble@sha256:f1e7e01021efd65dd1a2c56064be399f3e4de00fd021ac561325f2bfbb2b837a
 box=(docker run --rm --init --user "$(id -u):$(id -g)" --cap-drop=ALL
   --security-opt=no-new-privileges --shm-size=512m --pids-limit=512
-  -e HOME=/tmp -e CI=true -w /work -v "$root/work:/work")
+  -e HOME=/tmp -e CI=true -w /work)
 phase dependencies
 docker pull "$image" >/dev/null
-"${box[@]}" "$image" sh -ec '
+"${box[@]}" -v "$root/work:/work" "$image" sh -ec '
   node -e "if (!process.features.typescript) process.exit(1)"
   npm ci --ignore-scripts --no-audit --no-fund
 ' >/dev/null 2>&1
-box+=(--network=none)
+# Install once. Freeze all inputs (including tests, package files and tools).
+# Only the compilation step and the synthetic build get writable outputs.
+mkdir "$root/work/dist" "$root/work/.compiled" "$root/work/.synthetic"
+box+=(--network=none -v "$root/work:/work:ro")
 phase chromium
 "${box[@]}" "$image" npm exec --offline -- playwright install chromium >/dev/null 2>&1
 phase check
 "${box[@]}" "$image" npm run check >/dev/null 2>&1
 phase unit
-"${box[@]}" "$image" npm test >/dev/null 2>&1
+"${box[@]}" "$image" npm test 2>&1 | complete '# pass 3|# fail 0'
+
+# Build and inspect the public bundle before even starting local services.
+phase build
+"${box[@]}" -v "$root/work/dist:/work/dist" -v "$root/work/.compiled:/work/.compiled" \
+  "$image" npm run build >/dev/null 2>&1
+if [[ -f tests/static.mjs ]]; then
+  phase static
+  "${box[@]}" "$image" node tests/static.mjs 2>&1 | complete 'METRIC stage 4|METRIC page_errors 0'
+  phase discard
+  "${box[@]}" "$image" node tests/discard.mjs 2>&1 |
+    complete 'METRIC restore_cancel 1|METRIC saved_again 1|METRIC no_export_required 1|METRIC page_errors 0'
+fi
 
 phase cli
 curl -fsSL --retry 2 -o "$root/cli.tgz" \
@@ -51,11 +78,16 @@ relay=$!
 trap 'kill "$relay" 2>/dev/null || true; "$cli" stop --no-backup >/dev/null 2>&1 || true' EXIT
 for _ in {1..50}; do [[ -S "$root/bridge/api.sock" ]] && break; sleep .1; done
 [[ -S "$root/bridge/api.sock" ]]
-box+=(-v "$root/bridge:/bridge:ro" -e SUPABASE_ANON_KEY -e SUPABASE_URL=http://127.0.0.1:57481
+box+=(-v "$root/work/.synthetic:/work/.synthetic" -v "$root/bridge:/bridge:ro" -e SUPABASE_ANON_KEY -e SUPABASE_URL=http://127.0.0.1:57481
   "$image" node /bridge/relay.mjs /bridge/api.sock)
-for script in build e2e integration; do
+for script in e2e integration; do
   phase "$script"
+  if [[ "$script" == e2e ]]; then
+    end='METRIC stage 43'
+  else
+    end='METRIC stage 89'
+  fi
   "${box[@]}" npm run "$script" 2>&1 |
-    LC_ALL=C sed -nE '/^METRIC [a-z_]{1,32} [0-9]{1,13}$/p'
+    complete "$end"
 done
 phase complete
