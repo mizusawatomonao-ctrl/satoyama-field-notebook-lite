@@ -18,8 +18,14 @@ WF, DRIVER, RELAY, SELF = '.github/workflows/lite.yml', 'ci/full.sh', 'ci/relay.
 # The workflow pins this file. Normalize only those three checksum slots to
 # avoid a circular checksum. Review changes to either side independently.
 PINS = {
-    WF: '5da71bda4fbd0b3dec6b20e15c1a6b175ee25de3196d7eb2af898d437e86e7b3',
-    DRIVER: 'bc76ba0e552c383373ddc4659d7be97f86367e00afc5b157864f5397e5b794c2',
+    'ci/b1-quality.mjs': 'cd78a691f6df9749d307a622ba5b58d143c98b6b8c7d1463d6b84880fc728913',
+    'ci/b1-regression/loopback.mjs': 'b89155e31c4ad6c2e9a43f58432b7c3089a2c3696ff103d47ffd095e1295cea0',
+    'ci/b1-regression/tests/browser.mjs': '50db8498701ea10c916e1a36a05b78fdb779a3b1d8818450ac11e0b90f6b21a2',
+    'ci/b1-regression/tests/purge.mjs': '7f61111d9172b2bd838eb75180356f5c42f1c9b4230b2d9796f1a924c75d4859',
+    'ci/b1-regression/unit.mjs': 'ff42260af6ddd1bb1083b61fabdd4a8dcccf08daa6a2d9bb662ed476b452c204',
+    'ci/b1-regression/fixtures.mjs': '23442e13bed75814bd1dc0570e2bac644e52675d7e5a127b5d78e4f4452c2434',
+    WF: 'efb60a9629a838a3bb1f73a6e7c85367eddf122ce78804e915cc64232459a3e8',
+    DRIVER: '1c93ace6e15b8677b3444912a9b7f612fb53619f244e6976ebee3d1f0e9f4b55',
     RELAY: '0077702ecac57c668ecc153d12d5159910f035ad7a374ee30edd1e2ad87b000d',
 }
 # Git blob identifiers from the reviewed application tree.
@@ -53,7 +59,7 @@ CONFIG_PIN = 'a794b71a8d1d3b4d2d2284afa63cef670627b06bf7e97f427844c76c97ec80ca'
 DEVICE = {'app/device.ts', 'app/device.html', 'app/device-sw.js', STATIC, 'tests/discard.mjs'}
 # The trusted base can authorize one exact successor in a separate CI-only
 # review. Concatenate Git blob IDs in ORDER. An empty value means no approval.
-ORDER = (WF, SELF, DRIVER, RELAY)
+ORDER = (WF, SELF, DRIVER, RELAY, *(path for path in PINS if path.startswith('ci/b1-')))
 NEXT = ''
 PUBLISHED = '2e3aac036dc10c80540b6ee56fb92f34c34f2796'
 CHECKPOINT = 'ec9e54cb2788ab637cc9ea23758ceea51e8b89d8'
@@ -69,6 +75,27 @@ ANCHORS = {
     REVIEWED: '34f7f626eb4824293ddc69ebd83d595d23191697',
     PUBLISHED: '207078f4fdb0c5200fa38879d805142153926528',
 }
+# Toolchain and synthetic fixture changes require separate control review.
+B1_TOOL_PINS = {
+    '.gitattributes': '5798a9215000f63390be81cd07ea4caceede0838',
+    '.gitignore': '0fa91ff714db4430dd1875bb693e7142f65fbedb',
+    'build.mjs': 'c84ff437fe0d9007ee2ea0949e4c71f19fbbbe5f',
+    'loopback.mjs': 'cde9fe79122ffe40199de763fa44951738b6aa54',
+    'package-lock.json': '433f4fa57affb25da904de8ef92c81684ed59e7f',
+    'package.json': 'eb4a3eac2c4f3be7ce25423d17ee628bc1344360',
+    'start.mjs': '002d8b772f6edd1e4a112dfdcfcc95683311696e',
+    'tests/sample/input/a.png': '9b306e5990e2c7f6e0b5c0aaaccb130fecb4fec3',
+    'tests/sample/input/b.png': 'bc4cbace8955a0a5a2d7b76fdd70193b7e20165b',
+    'tests/sample/input/c.webm': '7445fae2491cfa9800dbb1b28bec99c0ccd14a57',
+    'tsconfig.json': 'ffb1dea43a791282c8186df6de30e9b439089fd0',
+}
+B1_PRODUCT = {'app/device-sw.js', 'app/device.html', 'app/device.ts', 'app/leaf.svg',
+              'app/manifest.webmanifest', 'app/style.css', 'app/vault.ts'}
+B1_TESTS = {'tests/all.mjs', 'tests/browser.mjs', 'tests/purge.mjs'}
+B1_FEATURE = 'tests/features.mjs'
+B1_REQUIRED = B1_TOOL_PINS.keys() | B1_PRODUCT | B1_TESTS | {'README.md'}
+ACTIVE_SCOPES = ('b1', 'controls', 'docs')
+PROVIDER_APP = 15368
 BRIDGE = '4f2c2f6f5f8ac45a1b3c1b258841ee941243748a'
 DOCUMENTS = {
     'README.md', 'README.ja.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md',
@@ -290,7 +317,7 @@ def preserve(left, right):
         oid(pair[0])
         require(re.fullmatch('[0-9a-f]{64}', pair[1]), 'suite-hash')
     for path, value in rules['EXTRA_PINS'].items():
-        require(path in APP or path in DEVICE, 'extra-path')
+        require(path in APP or path in DEVICE or path in B1_REQUIRED, 'extra-path')
         oid(value)
 
 
@@ -299,13 +326,13 @@ def transition(base, candidate):
     # Registration/cancellation may only change the single literal plus its
     # three workflow checksum slots. Activation consumes the registration.
     def split(data):
-        line = rb"(?m)^NEXT = '((?:[a-f0-9]{160})?)'$"
+        line = rb"(?m)^NEXT = '((?:[a-f0-9]{%d})?)'$" % (len(ORDER) * 40)
         matches = re.findall(line, data[SELF])
         require(len(matches) == 1, 'next-declaration')
         pin = digest(data[SELF]).encode()
         require(data[WF].count(pin) == 3, 'next-checksum')
         return matches[0], (re.sub(line, b'', data[SELF]), data[WF].replace(pin, b'VERIFIER'),
-                            data[DRIVER], data[RELAY])
+                            *(data[path] for path in ORDER[2:]))
 
     old, left = split(base)
     new, right = split(candidate)
@@ -332,7 +359,8 @@ def prior(event, env):
     base = control_bytes(old)
     require(controls(base)[SELF] == old[SELF], 'prior-controls')
     candidate = {p: new[p] for p in ORDER}
-    require(classify(candidate, event, env, snapshot, lambda p: Path(p).read_bytes()) == 'app', 'prior-scope')
+    require(classify(candidate, event, env, snapshot, lambda p: Path(p).read_bytes())
+            in ACTIVE_SCOPES, 'prior-scope')
 
 
 def oid(value):
@@ -344,7 +372,7 @@ def source(repo):
     require(repo['id'] == RID and repo['full_name'] == REPO, 'repository')
 
 
-def parse(event, env):
+def parse(event, env, historical=False):
     source(event['repository'])
     require(env['GITHUB_REPOSITORY'] == REPO and env['GITHUB_REPOSITORY_ID'] == str(RID), 'runner-repository')
     kind, ref, sha = env['GITHUB_EVENT_NAME'], env['GITHUB_REF'], oid(env['GITHUB_SHA'])
@@ -373,7 +401,9 @@ def parse(event, env):
         require(re.fullmatch('[A-Za-z0-9][A-Za-z0-9/._-]*', h) and h not in ('main', 'HEAD'), 'head-name')
         require(all(part and '..' not in part and not part.startswith('.') and
                     not part.endswith(('.', '.lock')) for part in h.split('/')), 'head-component')
-        if number == 1:
+        if not historical:
+            require(b == 'main' and h not in ('ci-lite', 'field-lite'), 'topic-branches')
+        elif number == 1:
             require((h, b) == ('ci-lite', 'main'), 'bootstrap-branches')
         elif number == 2:
             require(h == 'field-lite' and b in ('ci-lite', 'main'), 'app-branches')
@@ -401,15 +431,105 @@ def changed(before, after):
     return {p for p in before.keys() | after.keys() if before.get(p) != after.get(p)}
 
 
-def classify(ci, event, env, snapshot, read):
-    number, b, h, before, head, sha = parse(event, env)
+def topic_manifests(parents, before, tip, new):
+    chain = []
+    while tip != before:
+        require(len(parents[tip]) == 1, 'topic-lineage')
+        chain.append(tip)
+        tip = parents[tip][0]
+    require(chain, 'topic-empty')
+    return [manifest(commit) for commit in reversed(chain[1:])] + [new]
+
+
+DISCLOSURE = re.compile(
+    rb'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|'
+    rb'\bgh[pousr]_[A-Za-z0-9]{30,}\b|\bgithub_pat_[A-Za-z0-9_]{45,}\b|'
+    rb'\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}\b|'
+    rb'(?:[A-Za-z]:[/\\]Users[/\\]|/home/|/Users/)[A-Za-z0-9._-]+[/\\]',
+)
+
+
+def history_content(path, value, read=read_blob):
+    data = read(value)
+    require(blob(data) == value, 'history-blob')
+    if path.startswith('tests/sample/input/'):
+        require(B1_TOOL_PINS.get(path) == value, 'fixture-pin')
+        return
+    require(len(data) <= 8_000_000 and b'\0' not in data and not DISCLOSURE.search(data), 'disclosure')
+    if path in DOCUMENTS:
+        require(data.strip() and not data.decode('utf-8-sig').lstrip().startswith('#!'), 'document-format')
+
+
+def review_b1(ci, old, new, stages, diff, read=read_blob):
+    require(B1_REQUIRED <= new.keys(), 'b1-required')
+    require(all(new.get(path) == value for path, value in B1_TOOL_PINS.items()), 'b1-toolchain')
+    require(all(new.get(path) == value for path, value in EXTRA_PINS.items()), 'extra-pin')
+    first = not old.keys() & B1_PRODUCT
+    tests = B1_TESTS | {B1_FEATURE}
+    if not first and diff & B1_PRODUCT:
+        require(B1_FEATURE in diff, 'b1-feature-test')
+    allowed = B1_REQUIRED | DOCUMENTS | tests | ci.keys()
+    previous = old
+    for files in stages:
+        delta = changed(previous, files)
+        require(delta and previous.keys() <= files.keys() and files.keys() <= allowed, 'b1-intermediate-paths')
+        require(delta <= diff, 'b1-intermediate-paths')
+        for path in sorted(delta):
+            require(files[path] == new[path] or path in B1_PRODUCT | tests, 'b1-intermediate-bytes')
+            history_content(path, files[path], read)
+        previous = files
+
+
+def active_scope(ci, number, branch, before, head, sha, snapshot):
+    parents, trees, _, old, new, diff = snapshot
+    require(branch == 'main', 'active-base')
+    if number:
+        tip = head
+    else:
+        # For a merged PR verify its topic trees again. A regular single-parent
+        # main event still has to cover its entire actual first-parent range.
+        tip = parents[sha][1] if len(parents[sha]) == 2 else sha
+    require(trees[tip] == trees[sha], 'topic-tree')
+    stages = topic_manifests(parents, before, tip, new)
+    if diff.intersection(ORDER):
+        require(diff <= set(ORDER), 'mixed-ci')
+        previous = old
+        for files in stages:
+            delta = changed(previous, files)
+            require(delta and delta <= diff and all(files.get(path) == new.get(path) for path in delta),
+                    'intermediate-ci')
+            for path in sorted(delta):
+                history_content(path, files[path])
+            previous = files
+        transition(control_bytes(old), control_bytes(new))
+        require(all(new.get(path) == value for path, value in ci.items()), 'control-version')
+        return 'controls'
+    require(all(old.get(path) == value == new.get(path) for path, value in ci.items()), 'control-version')
+    if diff <= DOCUMENTS:
+        previous = old
+        for files in stages:
+            delta = changed(previous, files)
+            require(delta and delta <= diff and all(path in files and files[path] == new.get(path) for path in delta),
+                    'intermediate-docs')
+            for path in sorted(delta):
+                history_content(path, files[path])
+            previous = files
+        return 'docs'
+    review_b1(ci, old, new, stages, diff)
+    return 'b1'
+
+
+def classify(ci, event, env, snapshot, read, historical=False):
+    # Historical admission is exercised by built-in fixtures only.
+    number, b, h, before, head, sha = parse(event, env, historical=historical)
     parents, trees, refs, old, new, diff = snapshot
     require(refs['HEAD'] == sha, 'checkout-target')
     require(refs[h] == head, 'head-ref')
-    require(not parents[ROOT] and parents[REVIEWED] == [ROOT] and
-            parents[PUBLISHED] == [REVIEWED] and parents[CHECKPOINT] == [PUBLISHED] and
-            parents[PREVIOUS] == [CHECKPOINT] and parents[TIP] == [PREVIOUS], 'bootstrap-parents')
-    require(all(trees[k] == v for k, v in ANCHORS.items()), 'bootstrap-trees')
+    if historical:
+        require(not parents[ROOT] and parents[REVIEWED] == [ROOT] and
+                parents[PUBLISHED] == [REVIEWED] and parents[CHECKPOINT] == [PUBLISHED] and
+                parents[PREVIOUS] == [CHECKPOINT] and parents[TIP] == [PREVIOUS], 'bootstrap-parents')
+        require(all(trees[k] == v for k, v in ANCHORS.items()), 'bootstrap-trees')
     require(sha != before and head != before and before in history(parents, head), 'stale-base')
     require(oid(trees[sha]) == trees[head] and trees[before] != trees[sha], 'merge-tree')
     require(diff and diff == changed(old, new), 'path-delta')
@@ -430,6 +550,9 @@ def classify(ci, event, env, snapshot, read):
         require(before in first_parents(parents, sha), 'push-lineage')
         if len(parents[sha]) > 1:
             require(len(parents[sha]) == 2 and trees[sha] == trees[parents[sha][1]], 'push-merge')
+
+    if not historical:
+        return active_scope(ci, number, b, before, head, sha, snapshot)
 
     def primer(commit):
         if commit == TIP:
@@ -532,17 +655,7 @@ def inspect(event, env):
         parents[commit], trees[commit] = links, tree
     # Re-read both ends of each historical transition. The pinned tree IDs
     # also bind the modes and exact contents, including the original README.
-    reviewed = manifest(ROOT)
-    require(reviewed == README, 'root-manifest')
-    for key, paths in [(REVIEWED, set(ORDER)), (PUBLISHED, {WF, SELF, DRIVER}),
-                       (CHECKPOINT, {WF, SELF, DRIVER}), (PREVIOUS, {WF, SELF}), (TIP, {WF, SELF})]:
-        current = manifest(key)
-        require(set(current) == README.keys() | set(ORDER) and current[RELAY] == BRIDGE and
-                changed(reviewed, current) == paths, 'bootstrap-manifest')
-        reviewed = current
     old, new = manifest(before), manifest(sha)
-    if before == ROOT:
-        require(changed(reviewed, new) == {WF, SELF}, 'bootstrap-delta')
     diff = set(git('diff', '--name-only', '--no-renames', '-z', before, sha, '--').split('\0')[:-1])
     require(not git('status', '--porcelain', '--untracked-files=all', '--ignored'), 'workspace-status')
     require(all(not Path(p).is_symlink() and not Path(p).stat().st_mode & 0o111 and
@@ -553,7 +666,7 @@ def inspect(event, env):
 def receipt(job, scope, event, env, tree):
     run, attempt = env['GITHUB_RUN_ID'], env['GITHUB_RUN_ATTEMPT']
     require(all(re.fullmatch('[1-9][0-9]*', n) for n in (run, attempt)), 'run-attempt')
-    return digest(json.dumps([job, scope, RID, run, attempt, env['GITHUB_EVENT_NAME'],
+    return digest(json.dumps([job, scope, RID, PROVIDER_APP, run, attempt, env['GITHUB_EVENT_NAME'],
                               env['GITHUB_REF'], env['GITHUB_SHA'], tree, event],
                              sort_keys=True, separators=(',', ':')).encode())
 
@@ -561,7 +674,7 @@ def receipt(job, scope, event, env, tree):
 def gate(scope, review, full, env):
     require(env['SCOPE'] == scope, 'gate-scope')
     require(env['REVIEW_RESULT'] == 'success' and env['REVIEW'] == review, 'gate-integrity')
-    if scope == 'app':
+    if scope in ('app', *ACTIVE_SCOPES):
         require(env['FULL_RESULT'] == 'success' and env['FULL'] == full, 'gate-full')
     else:
         require(scope == 'initial' and env['FULL_RESULT'] == 'skipped' and env['FULL'] == '', 'gate-initial')
@@ -623,17 +736,25 @@ def hosted(job, ci):
     if job == 'gate':
         gate(scope, review, full, env)
         live_target(event, env)
-        print('Initial gate verified' if scope == 'initial' else 'Application gate verified')
+        print(f'Gate verified: {scope}')
         return
     if job == 'full':
-        require(scope == 'app' and env['REVIEW'] == review, 'full-receipt')
-        subprocess.run(['bash', 'ci/full.sh'], check=True)
+        require(scope in ACTIVE_SCOPES and env['REVIEW'] == review, 'full-receipt')
+        if scope == 'b1':
+            subprocess.run(['bash', 'ci/full.sh', scope], check=True)
+        elif scope == 'docs':
+            print('Documentation full: commit range and disclosure checks passed')
+        else:
+            print('Control-only full: pinned files, transition and verifier fixtures checked')
     live_target(event, env)
     with open(env['GITHUB_OUTPUT'], 'a') as output:
         print('scope=' + scope, 'receipt=' + (full if job == 'full' else review), sep='\n', file=output)
 
 
 def fixtures(data, ci):
+    def legacy(*args):
+        return classify(*args, historical=True)
+
     # Exercise the same decision functions with in-memory graphs, never hosted flags.
     # Verify diagnostic calls even in branches not entered by local fixtures.
     for call in ast.walk(ast.parse(data[SELF])):
@@ -700,65 +821,65 @@ def fixtures(data, ci):
                          commits=[dict(id=v, tree_id=trees[v]) for v in sorted(history(parents, sha)-history(parents, before))])
         refs = {base: before, branch: head, 'HEAD': sha}
         snapshot = (parents, trees, refs, old, new, changed(old, new))
-        require(classify(ci, event, env, snapshot, None) == scope, 'fixture-scope')
+        require(legacy(ci, event, env, snapshot, None) == scope, 'fixture-scope')
         for field in ('GITHUB_EVENT_NAME', 'GITHUB_SHA', 'GITHUB_REPOSITORY_ID',
                       'GITHUB_WORKFLOW_REF', 'GITHUB_WORKFLOW_SHA', 'GITHUB_REF'):
-            deny(classify, ci, event, {**env, field: 'other'}, snapshot, None)
-        deny(classify, ci, {**event, 'repository': {**repo, 'id': 1}}, env, snapshot, None)
+            deny(legacy, ci, event, {**env, field: 'other'}, snapshot, None)
+        deny(legacy, ci, {**event, 'repository': {**repo, 'id': 1}}, env, snapshot, None)
         if n:
-            deny(classify, ci, {**event, 'action': 'closed'}, env, snapshot, None)
+            deny(legacy, ci, {**event, 'action': 'closed'}, env, snapshot, None)
             for side in ('head', 'base'):
                 altered = deepcopy(event)
                 altered['pull_request'][side]['repo'] = dict(id=2, full_name=REPO)
-                deny(classify, ci, altered, env, snapshot, None)
+                deny(legacy, ci, altered, env, snapshot, None)
             altered = deepcopy(event)
             altered['pull_request']['merge_commit_sha'] = None
-            deny(classify, ci, altered, env, snapshot, None)
+            deny(legacy, ci, altered, env, snapshot, None)
             altered['action'] = 'synchronize'
-            require(classify(ci, altered, env, snapshot, None) == scope, 'fixture-sync')
+            require(legacy(ci, altered, env, snapshot, None) == scope, 'fixture-sync')
             altered['pull_request']['merge_commit_sha'] = 'a' * 40
-            require(classify(ci, altered, env, snapshot, None) == scope, 'fixture-different')
+            require(legacy(ci, altered, env, snapshot, None) == scope, 'fixture-different')
             for hint in ('', '0' * 40, 'invalid', head, before):
                 altered['pull_request']['merge_commit_sha'] = hint
-                deny(classify, ci, altered, env, snapshot, None)
+                deny(legacy, ci, altered, env, snapshot, None)
             altered['pull_request']['merge_commit_sha'] = sha
-            deny(classify, ci, {**altered, 'before': head}, env, snapshot, None)
-            deny(classify, ci, {**altered, 'after': before}, env, snapshot, None)
+            deny(legacy, ci, {**altered, 'before': head}, env, snapshot, None)
+            deny(legacy, ci, {**altered, 'after': before}, env, snapshot, None)
             del altered['pull_request']['merge_commit_sha']
-            deny(classify, ci, altered, env, snapshot, None)
+            deny(legacy, ci, altered, env, snapshot, None)
             altered['pull_request']['merge_commit_sha'] = ROOT
-            deny(classify, ci, altered, env, snapshot, None)
+            deny(legacy, ci, altered, env, snapshot, None)
         else:
             for patch in [dict(commits=[]), dict(forced=True), dict(before=h), dict(after=ROOT),
                           dict(ref='refs/tags/main'), dict(head_commit=dict(id=sha)), dict(head_commit=dict(id=sha, tree_id=ROOT))]:
-                deny(classify, ci, {**event, **patch}, env, snapshot, None)
+                deny(legacy, ci, {**event, **patch}, env, snapshot, None)
         for key in refs:
             altered = deepcopy(snapshot)
             altered[2][key] = 'e' * 40
-            deny(classify, ci, event, env, altered, None)
+            deny(legacy, ci, event, env, altered, None)
         for i, k, value in [(0, sha, [head, before] if n else []),
                             (0, REVIEWED, []), (1, sha, 'b' * 40)]:
             altered = deepcopy(snapshot)
             altered[i][k] = value
-            deny(classify, ci, event, env, altered, None)
-        deny(classify, ci, event, env, (*snapshot[:-1], set()), None)
+            deny(legacy, ci, event, env, altered, None)
+        deny(legacy, ci, event, env, (*snapshot[:-1], set()), None)
         for commit, links in [(PUBLISHED, [ROOT]), (CHECKPOINT, [REVIEWED]), (PREVIOUS, [PUBLISHED]),
                               (TIP, [CHECKPOINT]),
                               (c, [CHECKPOINT]), (c, [TIP, f])]:
             altered = deepcopy(snapshot)
             altered[0][commit] = links
-            deny(classify, ci, event, env, altered, None)
+            deny(legacy, ci, event, env, altered, None)
         for key in ANCHORS:
             altered = deepcopy(snapshot)
             altered[1][key] = h
-            deny(classify, ci, event, env, altered, None)
+            deny(legacy, ci, event, env, altered, None)
         if n == 3 or before == a:
             altered = deepcopy(snapshot)
             altered[0][h] = [a, f]
-            deny(classify, ci, event, env, altered, None)
+            deny(legacy, ci, event, env, altered, None)
         for files in [initial if scope == 'app' else app, {**new, '.npmrc': h},
                       {**new, SELF: h}, {**new, WF: h}, {**new, 'tests/unit.mjs': h}]:
-            deny(classify, ci, event, env, (*snapshot[:4], files, changed(old, files)), None)
+            deny(legacy, ci, event, env, (*snapshot[:4], files, changed(old, files)), None)
         review = receipt('integrity', scope, event, env, trees[sha])
         full = receipt('full', scope, event, env, trees[sha])
         passed = dict(REVIEW_RESULT='success', REVIEW=review, SCOPE=scope,
@@ -846,6 +967,44 @@ def fixtures(data, ci):
     print('Eight event paths, application contract and', rejected, 'rejection cases passed')
 
 
+def active_fixtures(data, ci):
+    def denied(code, fn, *args):
+        try:
+            fn(*args)
+        except Rejected as failure:
+            require(failure.args == (code,), 'active-fixture-reason')
+        else:
+            raise Rejected('active-fixture-accept')
+
+    require(controls(data) == ci and {p for p in ORDER if p.startswith('ci/b1-')} == {
+        'ci/b1-quality.mjs', 'ci/b1-regression/loopback.mjs', 'ci/b1-regression/tests/browser.mjs',
+        'ci/b1-regression/tests/purge.mjs', 'ci/b1-regression/unit.mjs', 'ci/b1-regression/fixtures.mjs',
+    }, 'active-runner-set')
+    app, test = 'app/device.ts', B1_FEATURE
+    original = {**ci, **B1_TOOL_PINS, **dict.fromkeys(B1_PRODUCT | B1_TESTS | {'README.md'}, blob(b'original'))}
+    app_bytes, test_bytes = b'const visible = 2;\n', b'assert.equal(visible, 2);\n'
+    proposed = {**original, app: blob(app_bytes), test: blob(test_bytes)}
+    affected = {app, test}
+    blobs = {blob(b): b for b in (app_bytes, test_bytes)}
+    review_b1(ci, original, proposed, [{**original, app: blob(app_bytes)}, proposed], affected, blobs.__getitem__)
+    denied('b1-feature-test', review_b1, ci, original, proposed, [proposed], {app}, blobs.__getitem__)
+    missing = {p: value for p, value in proposed.items() if p != 'tests/browser.mjs'}
+    denied('b1-required', review_b1, ci, original, missing, [missing], affected, blobs.__getitem__)
+    changed_lock = {**proposed, 'package-lock.json': blob(app_bytes)}
+    denied('b1-toolchain', review_b1, ci, original, changed_lock, [changed_lock], affected, blobs.__getitem__)
+    hidden = {**proposed, 'hidden.env': blob(app_bytes)}
+    denied('b1-intermediate-paths', review_b1, ci, original, proposed, [hidden, proposed], affected, blobs.__getitem__)
+    text = b'workspace ' + b'/ho' + b'me/fixture/path/'
+    denied('disclosure', history_content, app, blob(text), lambda _: text)
+    for scope in ACTIVE_SCOPES:
+        approved = dict(SCOPE=scope, REVIEW_RESULT='success', REVIEW='review', FULL_RESULT='success', FULL='full')
+        gate(scope, 'review', 'full', approved)
+        denied('gate-full', gate, scope, 'review', 'full', dict(approved, FULL_RESULT='skipped'))
+        denied('gate-full', gate, scope, 'review', 'full', dict(approved, FULL=''))
+        denied('gate-integrity', gate, scope, 'review', 'full', dict(approved, REVIEW_RESULT='failure'))
+    print('Active verifier: mutable B1, protected tools, intermediate scope and required results verified')
+
+
 def main():
     args = sys.argv[1:]
     if args == ['--prior']:
@@ -853,6 +1012,7 @@ def main():
     data = {p: Path(p).read_bytes() for p in files_under('ci', '.github')}
     ci = controls(data)
     fixtures(data, ci)
+    active_fixtures(data, ci)
     if args == ['--files']:
         skip = {'.git', '.github', 'ci', 'node_modules', 'dist', '.compiled', '.synthetic'}
         root = [p for p in Path('.').iterdir() if p.name not in skip]

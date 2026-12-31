@@ -33,17 +33,18 @@ jobs:
         shell: bash
         run: |
           [[ "$BASE" =~ ^[a-f0-9]{40}$ ]]
-          if [[ "$BASE" != 279008db1a2a721b1bf471e53c4771c3342f6225 ]]; then
-            git --no-replace-objects show "$BASE:ci/verify.py" | python3 -I - --prior
-          fi
-          echo 'ec50f31614656fb4f081dc7915d28805c21aeba663bb5251f1e0cf3a8f6fb5b5  ci/verify.py' | sha256sum --check --status
+          git --no-replace-objects show "$BASE:ci/verify.py" | python3 -I - --prior
+          echo 'cc541d1e6ccd8342adb1c1da7e31f526e73e8a233dfcff5a4d951936e9751a20  ci/verify.py' | sha256sum --check --status
           bash -n ci/full.sh
           node --check ci/relay.mjs
           python3 -I ci/verify.py integrity
 
   full:
     needs: integrity
-    if: needs.integrity.result == 'success' && needs.integrity.outputs.scope == 'app'
+    if: >-
+      needs.integrity.result == 'success' &&
+      (needs.integrity.outputs.scope == 'controls' || needs.integrity.outputs.scope == 'docs' ||
+       needs.integrity.outputs.scope == 'b1')
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     outputs:
@@ -58,7 +59,7 @@ jobs:
         env:
           REVIEW: ${{ needs.integrity.outputs.receipt }}
         run: |
-          echo 'ec50f31614656fb4f081dc7915d28805c21aeba663bb5251f1e0cf3a8f6fb5b5  ci/verify.py' | sha256sum --check --status
+          echo 'cc541d1e6ccd8342adb1c1da7e31f526e73e8a233dfcff5a4d951936e9751a20  ci/verify.py' | sha256sum --check --status
           python3 -I ci/verify.py full
 
   gate:
@@ -86,5 +87,5 @@ jobs:
           FULL_RESULT: ${{ needs.full.result }}
           FULL: ${{ needs.full.outputs.receipt }}
         run: |
-          echo 'ec50f31614656fb4f081dc7915d28805c21aeba663bb5251f1e0cf3a8f6fb5b5  ci/verify.py' | sha256sum --check --status
+          echo 'cc541d1e6ccd8342adb1c1da7e31f526e73e8a233dfcff5a4d951936e9751a20  ci/verify.py' | sha256sum --check --status
           python3 -I ci/verify.py gate
