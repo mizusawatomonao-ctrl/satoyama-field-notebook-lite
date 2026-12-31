@@ -34,7 +34,7 @@ jobs:
         run: |
           [[ "$BASE" =~ ^[a-f0-9]{40}$ ]]
           git --no-replace-objects show "$BASE:ci/verify.py" | python3 -I - --prior
-          echo 'cc541d1e6ccd8342adb1c1da7e31f526e73e8a233dfcff5a4d951936e9751a20  ci/verify.py' | sha256sum --check --status
+          echo 'f6764e5d5f1b60f170c656a7935914a9cefef211101a74612f4c002f827f1f6c  ci/verify.py' | sha256sum --check --status
           bash -n ci/full.sh
           node --check ci/relay.mjs
           python3 -I ci/verify.py integrity
@@ -59,7 +59,7 @@ jobs:
         env:
           REVIEW: ${{ needs.integrity.outputs.receipt }}
         run: |
-          echo 'cc541d1e6ccd8342adb1c1da7e31f526e73e8a233dfcff5a4d951936e9751a20  ci/verify.py' | sha256sum --check --status
+          echo 'f6764e5d5f1b60f170c656a7935914a9cefef211101a74612f4c002f827f1f6c  ci/verify.py' | sha256sum --check --status
           python3 -I ci/verify.py full
 
   gate:
@@ -87,5 +87,5 @@ jobs:
           FULL_RESULT: ${{ needs.full.result }}
           FULL: ${{ needs.full.outputs.receipt }}
         run: |
-          echo 'cc541d1e6ccd8342adb1c1da7e31f526e73e8a233dfcff5a4d951936e9751a20  ci/verify.py' | sha256sum --check --status
+          echo 'f6764e5d5f1b60f170c656a7935914a9cefef211101a74612f4c002f827f1f6c  ci/verify.py' | sha256sum --check --status
           python3 -I ci/verify.py gate

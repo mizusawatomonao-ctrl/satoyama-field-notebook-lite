@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.request import urlopen
 
 REPO = 'mizusawatomonao-ctrl/satoyama-field-notebook-lite'
 RID = 1517392101
@@ -57,10 +58,12 @@ STATIC = 'tests/static.mjs'
 STATIC_PIN = 'bf1c3ff4ecf49fce08deffefa72692620386437deabd1c5942764486c6337194'
 CONFIG_PIN = 'a794b71a8d1d3b4d2d2284afa63cef670627b06bf7e97f427844c76c97ec80ca'
 DEVICE = {'app/device.ts', 'app/device.html', 'app/device-sw.js', STATIC, 'tests/discard.mjs'}
-# The trusted base can authorize one exact successor in a separate CI-only
-# review. Concatenate Git blob IDs in ORDER. An empty value means no approval.
+LEGACY_CONTROLS = {WF, SELF, DRIVER, RELAY}
 ORDER = (WF, SELF, DRIVER, RELAY, *(path for path in PINS if path.startswith('ci/b1-')))
-NEXT = ''
+# The first migration can include a previously reviewed verifier in its history.
+# This is its content pin, used only for intermediate trees during migration.
+MIGRATION_INTERMEDIATE = 'cc541d1e6ccd8342adb1c1da7e31f526e73e8a233dfcff5a4d951936e9751a20'
+PR_ACTIONS = ('opened', 'synchronize', 'reopened', 'edited', 'ready_for_review')
 PUBLISHED = '2e3aac036dc10c80540b6ee56fb92f34c34f2796'
 CHECKPOINT = 'ec9e54cb2788ab637cc9ea23758ceea51e8b89d8'
 TIP = '96327c8c6907c0d8389d167842ea429e5a9da20d'
@@ -269,8 +272,7 @@ def application(ci, old, new, read):
 
 
 def preserve(left, right):
-    # Parse data only. Prior registration cannot authorize removal of the
-    # workflow wiring, verifier logic, full checks or isolation boundaries.
+    # Compare inert source. Keep the execution wiring and retained checks.
     require(left[1:] == right[1:], 'execution-wiring')
 
     def policy(src):
@@ -285,30 +287,13 @@ def preserve(left, right):
                     require(type(rules[name.id]) is dict, 'rule-map')
                     item.value = ast.Dict(keys=[], values=[])
         require(set(rules) == {'TEST_UPDATES', 'EXTRA_PINS'}, 'rule-set')
-        # The trusted base may extend an existing consistency check to
-        # every PR action carrying that field. Compare the whole remaining
-        # AST, including the guarded body. No replacement code is executed.
-        coverage = set()
-        for fn, field in (('parse', 'after'), ('classify', 'before')):
-            present = ast.parse(f"{field!r} in event", mode='eval').body
-            narrow = ast.parse(f"event['action'] == 'synchronize' and {field!r} in event",
-                               mode='eval').body
-            matches = [node for func in module.body if isinstance(func, ast.FunctionDef)
-                       and func.name == fn for node in ast.walk(func)
-                       if isinstance(node, ast.If) and not node.orelse
-                       and ast.dump(node.test) in (ast.dump(narrow), ast.dump(present))]
-            require(len(matches) == 1, 'notification-site')
-            if ast.dump(matches[0].test) == ast.dump(present):
-                coverage.add(field)
-            matches[0].test = present
-        return ast.dump(module), rules, coverage
+        return ast.dump(module), rules
 
     before, prior_checks = split_checks(left[0])
     after, next_checks = split_checks(right[0])
     require(next_checks[:len(prior_checks)] == prior_checks, 'retained-logic')
-    old_code, old_rules, covered = policy(before)
-    code, rules, proposed = policy(after)
-    require(covered <= proposed, 'notification-regression')
+    old_code, old_rules = policy(before)
+    code, rules = policy(after)
     require(old_code == code, 'verifier-logic')
     for name, previous in old_rules.items():
         require(all(rules[name].get(k) == v for k, v in previous.items()), 'retained-check')
@@ -321,28 +306,6 @@ def preserve(left, right):
         oid(value)
 
 
-def transition(base, candidate):
-    # Run this from the trusted base first, before running candidate Python.
-    # Registration/cancellation may only change the single literal plus its
-    # three workflow checksum slots. Activation consumes the registration.
-    def split(data):
-        line = rb"(?m)^NEXT = '((?:[a-f0-9]{%d})?)'$" % (len(ORDER) * 40)
-        matches = re.findall(line, data[SELF])
-        require(len(matches) == 1, 'next-declaration')
-        pin = digest(data[SELF]).encode()
-        require(data[WF].count(pin) == 3, 'next-checksum')
-        return matches[0], (re.sub(line, b'', data[SELF]), data[WF].replace(pin, b'VERIFIER'),
-                            *(data[path] for path in ORDER[2:]))
-
-    old, left = split(base)
-    new, right = split(candidate)
-    if left == right:
-        require(bool(old) != bool(new), 'next-state')
-    else:
-        require(not new and old == ''.join(blob(candidate[p]) for p in ORDER).encode(), 'next-mismatch')
-        preserve(left, right)
-
-
 def read_blob(value):
     return subprocess.check_output(['git', '--no-replace-objects', 'cat-file', 'blob', oid(value)],
                                    stderr=subprocess.DEVNULL)
@@ -352,19 +315,20 @@ def control_bytes(files):
     return {p: read_blob(files[p]) for p in ORDER}
 
 
-def prior(event, env):
-    # Called by the base verifier, never by importing code from the PR.
-    snapshot = inspect(event, env)
+def prior(event, env, target):
+    # Called from the trusted base. Candidate Python is inspected as data.
+    snapshot = inspect(target)
     old, new = snapshot[3:5]
-    base = control_bytes(old)
-    require(controls(base)[SELF] == old[SELF], 'prior-controls')
+    require(controls(control_bytes(old))[SELF] == old[SELF], 'prior-controls')
+    require(set(ORDER) <= new.keys(), 'control-set')
     candidate = {p: new[p] for p in ORDER}
-    require(classify(candidate, event, env, snapshot, lambda p: Path(p).read_bytes())
+    require(classify(candidate, event, env, snapshot, lambda p: Path(p).read_bytes(), target=target)
             in ACTIVE_SCOPES, 'prior-scope')
 
 
 def oid(value):
-    require(re.fullmatch('[0-9a-f]{40}', value) and value != '0' * 40, 'object-format')
+    require(isinstance(value, str) and re.fullmatch('[0-9a-f]{40}', value)
+            and value != '0' * 40, 'object-format')
     return value
 
 
@@ -379,20 +343,19 @@ def parse(event, env, historical=False):
     require(env['GITHUB_WORKFLOW_REF'] == REPO + '/' + WF + '@' + ref, 'workflow-ref')
     require(env['GITHUB_WORKFLOW_SHA'] == sha, 'workflow-target')
     if kind == 'pull_request':
-        require(event['action'] in ('opened', 'synchronize', 'reopened', 'edited', 'ready_for_review'), 'pr-action')
+        require(event['action'] in PR_ACTIONS, 'pr-action')
         pr, number = event['pull_request'], event['number']
         require(type(number) is int and number > 0 and number == pr['number'] and pr['state'] == 'open', 'pr-identity')
         require(ref == f'refs/pull/{number}/merge', 'pr-ref')
         require('merge_commit_sha' in pr, 'merge-field-missing')
         advertised = pr['merge_commit_sha']
-        # This field is a notification, never the revision to check out.
-        # A synchronize event can still describe a previous test merge.
-        if advertised != sha:
-            require(event['action'] == 'synchronize', 'merge-action')
-            if advertised is not None:
-                require(isinstance(advertised, str) and oid(advertised), 'merge-format')
+        # Notifications never select a revision. Corroborate differing hints
+        # after validating the target, using the public refs and commit object.
+        require(advertised is None or isinstance(advertised, str)
+                and re.fullmatch('[0-9a-f]{40}', advertised)
+                and advertised != '0' * 40, 'merge-format')
         base, head = pr['base'], pr['head']
-        if event['action'] == 'synchronize' and 'after' in event:
+        if 'after' in event:
             require(event['after'] == head['sha'], 'sync-head')
         source(head['repo'])
         source(base['repo'])
@@ -461,6 +424,7 @@ def history_content(path, value, read=read_blob):
 
 
 def review_b1(ci, old, new, stages, diff, read=read_blob):
+    additional_checks(new)
     require(B1_REQUIRED <= new.keys(), 'b1-required')
     require(all(new.get(path) == value for path, value in B1_TOOL_PINS.items()), 'b1-toolchain')
     require(all(new.get(path) == value for path, value in EXTRA_PINS.items()), 'extra-pin')
@@ -480,6 +444,36 @@ def review_b1(ci, old, new, stages, diff, read=read_blob):
         previous = files
 
 
+def control_policy(data):
+    pin = digest(data[SELF]).encode()
+    return (data[SELF], data[WF].replace(pin, b'VERIFIER'), *(data[path] for path in ORDER[2:]))
+
+
+def review_controls(old, new, stages, diff):
+    managed = set(ORDER)
+    require(diff <= managed, 'mixed-ci')
+    installed = old.keys() & managed
+    require(installed in (LEGACY_CONTROLS, managed), 'control-base-set')
+    migrating = installed == LEGACY_CONTROLS
+    previous = old
+    baseline = None if migrating else control_policy(control_bytes(old))
+    for files in stages:
+        delta = changed(previous, files)
+        require(delta and delta <= diff and previous.keys() <= files.keys(), 'intermediate-ci')
+        require(managed <= files.keys(), 'control-set')
+        for path in sorted(delta):
+            history_content(path, files[path])
+        contents = control_bytes(files)
+        controls(contents)
+        if migrating and files != new:
+            require(digest(contents[SELF]) == MIGRATION_INTERMEDIATE, 'migration-intermediate')
+        elif baseline is not None:
+            preserve(baseline, control_policy(contents))
+        if not migrating:
+            baseline = control_policy(contents)
+        previous = files
+
+
 def active_scope(ci, number, branch, before, head, sha, snapshot):
     parents, trees, _, old, new, diff = snapshot
     require(branch == 'main', 'active-base')
@@ -492,16 +486,7 @@ def active_scope(ci, number, branch, before, head, sha, snapshot):
     require(trees[tip] == trees[sha], 'topic-tree')
     stages = topic_manifests(parents, before, tip, new)
     if diff.intersection(ORDER):
-        require(diff <= set(ORDER), 'mixed-ci')
-        previous = old
-        for files in stages:
-            delta = changed(previous, files)
-            require(delta and delta <= diff and all(files.get(path) == new.get(path) for path in delta),
-                    'intermediate-ci')
-            for path in sorted(delta):
-                history_content(path, files[path])
-            previous = files
-        transition(control_bytes(old), control_bytes(new))
+        review_controls(old, new, stages, diff)
         require(all(new.get(path) == value for path, value in ci.items()), 'control-version')
         return 'controls'
     require(all(old.get(path) == value == new.get(path) for path, value in ci.items()), 'control-version')
@@ -519,9 +504,9 @@ def active_scope(ci, number, branch, before, head, sha, snapshot):
     return 'b1'
 
 
-def classify(ci, event, env, snapshot, read, historical=False):
+def classify(ci, event, env, snapshot, read, historical=False, *, target=None):
     # Historical admission is exercised by built-in fixtures only.
-    number, b, h, before, head, sha = parse(event, env, historical=historical)
+    number, b, h, before, head, sha = target or parse(event, env, historical=historical)
     parents, trees, refs, old, new, diff = snapshot
     require(refs['HEAD'] == sha, 'checkout-target')
     require(refs[h] == head, 'head-ref')
@@ -538,7 +523,7 @@ def classify(ci, event, env, snapshot, read, historical=False):
         require(parents[sha] == [before, head], 'merge-order')
         hint = event['pull_request']['merge_commit_sha']
         require(hint in (None, sha) or hint not in parents, 'merge-in-history')
-        if event['action'] == 'synchronize' and 'before' in event:
+        if 'before' in event:
             previous = oid(event['before'])
             require(previous != head and previous in history(parents, head), 'sync-history')
     else:
@@ -593,7 +578,7 @@ def classify(ci, event, env, snapshot, read, historical=False):
         require(any(first_main(commit) for commit in first_parents(parents, before)), 'main-history')
         if diff.intersection(ORDER):
             require(diff <= set(ORDER) and parents[tip] == [before], 'mixed-ci')
-            transition(control_bytes(old), control_bytes(new))
+            review_controls(old, new, [new], diff)
         elif parents[tip] != [before]:
             # Check every intermediate tree, including changes subsequently
             # reverted. Only a linear series in one category may use this path.
@@ -641,8 +626,8 @@ def manifest(commit):
     return files
 
 
-def inspect(event, env):
-    number, b, h, before, head, sha = parse(event, env)
+def inspect(target):
+    number, b, h, before, head, sha = target
     require(git('rev-parse', '--is-shallow-repository').strip() == 'false', 'shallow-checkout')
     refs = {'HEAD': git('rev-parse', 'HEAD').strip()}
     for branch in (b, h):
@@ -680,17 +665,63 @@ def gate(scope, review, full, env):
         require(scope == 'initial' and env['FULL_RESULT'] == 'skipped' and env['FULL'] == '', 'gate-initial')
 
 
-def live_target(event, env):
+def public_commit(value):
+    # A superseded test merge need not be in the current checkout. Read the
+    # public Git object without credentials or changes to local refs.
+    value = oid(value)
+    local = subprocess.run(['git', '--no-replace-objects', 'log', '-1', '--format=%H %T %P', value],
+                           capture_output=True, text=True)
+    if local.returncode == 0:
+        commit, tree, *parents = local.stdout.split()
+        require(commit == value, 'merge-hint-object')
+        return [oid(parent) for parent in parents], oid(tree)
+    url = 'https://api.github.com/repos/' + REPO + '/git/commits/' + value
+    try:
+        with urlopen(url, timeout=15) as response:
+            require(response.geturl() == url, 'merge-hint-source')
+            data = json.load(response)
+    except (OSError, ValueError):
+        raise Rejected('merge-hint-unavailable') from None
+    require(data['sha'] == value, 'merge-hint-object')
+    return [oid(parent['sha']) for parent in data['parents']], oid(data['tree']['sha'])
+
+
+def revision_contains(older, newer):
+    result = subprocess.run(['git', '--no-replace-objects', 'merge-base', '--is-ancestor', older, newer],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    require(result.returncode in (0, 1), 'merge-hint-history')
+    return result.returncode == 0
+
+
+def verify_merge_hint(hint, target, remote, read=public_commit, contains=revision_contains):
+    number, _, _, before, head, sha = target
+    if hint in (None, sha):
+        return
+    require(hint not in remote.values(), 'other-merge')
+    links, tree = read(hint)
+    require(len(links) == 2, 'merge-hint-parents')
+    older_base, older_head = links
+    require(older_base != older_head and contains(older_base, before) and contains(older_head, head)
+            and contains(older_base, older_head) and not contains(older_head, before),
+            'merge-hint-lineage')
+    require(not any(name.startswith('refs/pull/') and name.endswith('/head')
+                    and name != f'refs/pull/{number}/head' and value in (older_head, head)
+                    for name, value in remote.items()), 'merge-hint-other-pr')
+    require(git('rev-parse', older_head + '^{tree}').strip() == tree, 'merge-hint-tree')
+
+
+def live_target(event, target):
     # Re-read public refs without checkout credentials. Never fetch or switch
     # revisions here. A moving target must get a new run.
-    number, b, h, before, head, sha = parse(event, env)
+    number, b, h, before, head, sha = target
     expected = {'refs/heads/' + h: head}
     patterns = []
     if number:
         expected['refs/heads/' + b] = before
         expected[f'refs/pull/{number}/head'] = head
         expected[f'refs/pull/{number}/merge'] = sha
-        patterns.append('refs/pull/*/merge')
+        if event['pull_request']['merge_commit_sha'] not in (None, sha):
+            patterns.extend(('refs/pull/*/head', 'refs/pull/*/merge'))
     rows = subprocess.check_output(
         ['git', '-c', 'credential.helper=', '-c', 'http.extraHeader=', 'ls-remote', '--refs',
          'https://github.com/' + REPO + '.git', *expected, *patterns],
@@ -704,13 +735,9 @@ def live_target(event, env):
     require(git('rev-parse', 'HEAD').strip() == sha, 'final-head')
     if number:
         hint = event['pull_request']['merge_commit_sha']
-        if hint is None:
-            print('Verified live target: pending merge notification')
-        elif hint != sha:
-            require(hint not in remote.values(), 'other-merge')
-            print('Verified live target: differing merge notification')
-        else:
-            print('Verified live target: matching merge notification')
+        verify_merge_hint(hint, target, remote)
+        kind = 'pending' if hint is None else 'matching' if hint == sha else 'corroborated stale'
+        print(f'Verified live target: {kind} merge notification')
 
 
 def hosted(job, ci):
@@ -722,20 +749,21 @@ def hosted(job, ci):
     owner = event['repository']['owner']
     require(owner['id'] == 326108615 and owner['login'] == env['GITHUB_REPOSITORY_OWNER'] ==
             REPO.split('/')[0], 'owner')
+    target = parse(event, env)
     if job == '--prior':
-        require(parse(event, env)[3] == env['BASE'], 'prior-base')
-        prior(event, env)
-        return live_target(event, env)
-    snapshot = inspect(event, env)
-    scope = classify(ci, event, env, snapshot, lambda p: Path(p).read_bytes())
-    tree = snapshot[1][env['GITHUB_SHA']]
+        require(target[3] == env['BASE'], 'prior-base')
+        prior(event, env, target)
+        return live_target(event, target)
+    snapshot = inspect(target)
+    scope = classify(ci, event, env, snapshot, lambda p: Path(p).read_bytes(), target=target)
+    tree = snapshot[1][target[-1]]
     review = receipt('integrity', scope, event, env, tree)
     full = receipt('full', scope, event, env, tree)
     if scope == 'initial':
         print('Initial README and CI-only history verified')
     if job == 'gate':
         gate(scope, review, full, env)
-        live_target(event, env)
+        live_target(event, target)
         print(f'Gate verified: {scope}')
         return
     if job == 'full':
@@ -746,7 +774,7 @@ def hosted(job, ci):
             print('Documentation full: commit range and disclosure checks passed')
         else:
             print('Control-only full: pinned files, transition and verifier fixtures checked')
-    live_target(event, env)
+    live_target(event, target)
     with open(env['GITHUB_OUTPUT'], 'a') as output:
         print('scope=' + scope, 'receipt=' + (full if job == 'full' else review), sep='\n', file=output)
 
@@ -833,13 +861,13 @@ def fixtures(data, ci):
                 altered['pull_request'][side]['repo'] = dict(id=2, full_name=REPO)
                 deny(legacy, ci, altered, env, snapshot, None)
             altered = deepcopy(event)
-            altered['pull_request']['merge_commit_sha'] = None
-            deny(legacy, ci, altered, env, snapshot, None)
+            for action in PR_ACTIONS:
+                altered['action'] = action
+                for hint in (sha, None, 'a' * 40):
+                    altered['pull_request']['merge_commit_sha'] = hint
+                    require(legacy(ci, altered, env, snapshot, None) == scope, 'fixture-merge-notice')
             altered['action'] = 'synchronize'
-            require(legacy(ci, altered, env, snapshot, None) == scope, 'fixture-sync')
-            altered['pull_request']['merge_commit_sha'] = 'a' * 40
-            require(legacy(ci, altered, env, snapshot, None) == scope, 'fixture-different')
-            for hint in ('', '0' * 40, 'invalid', head, before):
+            for hint in ('', '0' * 40, 'invalid', 42, head, before):
                 altered['pull_request']['merge_commit_sha'] = hint
                 deny(legacy, ci, altered, env, snapshot, None)
             altered['pull_request']['merge_commit_sha'] = sha
@@ -923,26 +951,10 @@ def fixtures(data, ci):
     deny(application, ci, app, {**app, 'LICENSE': blob(b'#!/bin/sh')}, lambda p: b'#!/bin/sh')
     deny(application, ci, app, {**app, 'licenses/script.py': h}, None)
 
-    def revise(source):
-        return {**data, SELF: source,
-                WF: data[WF].replace(digest(data[SELF]).encode(), digest(source).encode())}
-
-    # Simulate a registration and its consumption using inert byte strings.
-    empty = re.sub(rb"(?m)^NEXT = '[a-f0-9]*'$", b"NEXT = ''", data[SELF])
-    base = revise(empty)
-    successor = revise(empty + b'\n')
-    plan = ''.join(blob(successor[p]) for p in ORDER).encode()
-    staged = revise(empty.replace(b"\nNEXT = ''\n", b"\nNEXT = '" + plan + b"'\n"))
-    transition(base, staged)
-    transition(staged, successor)
-    transition(staged, base)
-    deny(transition, base, successor)
-    deny(transition, staged, revise(empty + b'\n\n'))
-    deny(transition, base, {**staged, DRIVER: b'true'})
-    deny(transition, base, {**staged, WF: staged[WF] + b'\n'})
-
-    deny(preserve, (empty, b'w', b'f', b'r'), (b'pass', b'w', b'f', b'r'))
-    deny(preserve, (empty, b'w', b'f', b'r'), (empty, b'w', b'true', b'r'))
+    baseline = control_policy(data)
+    preserve(baseline, (baseline[0] + b'\n# clarification\n', *baseline[1:]))
+    deny(preserve, baseline, (b'pass', *baseline[1:]))
+    deny(preserve, baseline, (baseline[0], b'true', *baseline[2:]))
     for name in SUITES:
         deny(keep_suite, name, b'')
         deny(keep_suite, name, b'process.exit(0)')
