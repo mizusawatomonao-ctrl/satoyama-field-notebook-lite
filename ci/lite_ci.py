@@ -1,5 +1,6 @@
 """Lite CI target, history and job-result checks. Uses Git and the Python standard library."""
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -173,16 +174,20 @@ def lookup_notice(value):
     return oid(data['tree']['sha']), [oid(parent['sha']) for parent in data['parents']]
 
 
-def live(target, read=lookup_notice):
+def live(target, *, verify_notice, read=lookup_notice):
     expected = target.refs()
     stale = target.notice not in (None, target.sha)
-    if stale:
+    candidate_heads = {target.head}
+    # The integrity job establishes any historical notice. Later jobs bind to
+    # its successful check for exactly the same job payload and runner attempt.
+    if stale and verify_notice:
         tree, links = read(target.notice)
         require(len(links) == 2, 'merge-notice-parents')
         old_base, old_head = links
         require(old_base in ancestors(target.base) and old_head in ancestors(target.head)
                 and old_head not in ancestors(target.base), 'merge-notice-lineage')
         require(tree == merge_tree(old_base, old_head), 'merge-notice-tree')
+        candidate_heads.add(old_head)
     patterns = ('refs/pull/*/head', 'refs/pull/*/merge') if stale else ()
     remote = {}
     for row in git('-c', 'credential.helper=', '-c', 'http.extraHeader=', 'ls-remote',
@@ -194,7 +199,7 @@ def live(target, read=lookup_notice):
     if stale:
         require(target.notice not in remote.values() and
                 not any(key.startswith('refs/pull/') and key.endswith('/head')
-                        and key != f'refs/pull/{target.pr}/head' and value in (old_head, target.head)
+                        and key != f'refs/pull/{target.pr}/head' and value in candidate_heads
                         for key, value in remote.items()), 'merge-notice-other-pr')
     require(git('rev-parse', 'HEAD') == target.sha, 'checkout-moved')
 
@@ -257,9 +262,14 @@ def scope_for(target, final):
     return ','.join(sorted(scopes))
 
 
-def stamp(env, target, tree, scope, job):
+def event_identity(event):
+    payload = json.dumps(event, sort_keys=True, separators=(',', ':')).encode()
+    return sha256(payload).hexdigest()
+
+
+def stamp(env, target, tree, scope, job, event_id):
     return '/'.join((job, number(env['GITHUB_RUN_ID']), number(env['GITHUB_RUN_ATTEMPT']),
-                     env['GITHUB_WORKFLOW_SHA'], target.sha, tree, scope))
+                     env['GITHUB_WORKFLOW_SHA'], target.sha, tree, scope, event_id))
 
 
 def tests(active):
@@ -289,6 +299,7 @@ def main(job, env):
             and env.get('RUNNER_OS') == 'Linux', 'runner')
     event = json.loads(Path(env['GITHUB_EVENT_PATH']).read_text())
     target = parse(event, env)
+    event_id = event_identity(event)
     tree = checkout(target)
     final = names(target.base, target.sha)
     scope = scope_for(target, final)
@@ -300,15 +311,15 @@ def main(job, env):
     else:
         require(scope and env.get('SCOPE') == scope, 'scope-mismatch')
     if job != 'integrity':
-        completed(env, 'INTEGRITY', stamp(env, target, tree, scope, 'integrity'))
+        completed(env, 'INTEGRITY', stamp(env, target, tree, scope, 'integrity', event_id))
     if job == 'full':
         tests(scope)
     if job == 'gate':
-        completed(env, 'FULL', stamp(env, target, tree, scope, 'full'))
-    live(target)
+        completed(env, 'FULL', stamp(env, target, tree, scope, 'full', event_id))
+    live(target, verify_notice=job == 'integrity')
     print(f'{job}: checkout {target.sha} tree {tree}; scope {scope}')
     if job != 'gate':
-        expected = stamp(env, target, tree, scope, job)
+        expected = stamp(env, target, tree, scope, job, event_id)
         with Path(env['GITHUB_OUTPUT']).open('a', encoding='utf-8') as output:
             print(f'scope={scope}\nstamp={expected}', file=output)
 

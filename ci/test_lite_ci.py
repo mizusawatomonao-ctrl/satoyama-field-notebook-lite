@@ -65,20 +65,26 @@ class ReviewTests(unittest.TestCase):
 
     def test_failed_missing_or_replayed_job_result(self):
         target=self.parse()
+        event_id = ci['event_identity'](self.event)
         for job in ('INTEGRITY','FULL'):
-            expected=ci['stamp'](self.env,target,X,'ci',job.lower())
+            expected=ci['stamp'](self.env,target,X,'ci',job.lower(),event_id)
             passed={job+'_RESULT':'success',job+'_STAMP':expected}
             ci['completed'](passed,job,expected)
             for result in ('failure','skipped','neutral','cancelled','unknown',None):
                 with self.subTest(job=job,result=result):
                     with self.assertRaisesRegex(ci['Reject'],f'^required-{job.lower()}$'):
                         ci['completed']({**passed,job+'_RESULT':result},job,expected)
+            altered=copy.deepcopy(self.event)
+            altered['pull_request']['merge_commit_sha']='4'*40
+            wrong=ci['stamp'](self.env,target,X,'ci',job.lower(),ci['event_identity'](altered))
+            with self.assertRaisesRegex(ci['Reject'],f'^result-version-{job.lower()}$'):
+                ci['completed']({**passed,job+'_STAMP':wrong},job,expected)
             other='full' if job=='INTEGRITY' else 'integrity'
-            wrong=ci['stamp'](self.env,target,X,'ci',other)
+            wrong=ci['stamp'](self.env,target,X,'ci',other,event_id)
             with self.assertRaisesRegex(ci['Reject'],f'^result-version-{job.lower()}$'):
                 ci['completed']({**passed,job+'_STAMP':wrong},job,expected)
             for key in ('GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','GITHUB_WORKFLOW_SHA'):
-                wrong=ci['stamp']({**self.env,key:'99'},target,X,'ci',job.lower())
+                wrong=ci['stamp']({**self.env,key:'99'},target,X,'ci',job.lower(),event_id)
                 with self.assertRaisesRegex(ci['Reject'],f'^result-version-{job.lower()}$'):
                     ci['completed']({**passed,job+'_STAMP':wrong},job,expected)
 
