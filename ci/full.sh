@@ -16,6 +16,40 @@ complete() {
 }
 
 # Copy before starting any services. No .git, runner files or CLI state.
+if [[ ${1:-app} == b1 ]]; then
+  root=$(mktemp -d)
+  trap 'rm -rf -- "$root"' EXIT
+  mkdir "$root/work" "$root/browser" "$root/deps" "$root/quality" "$root/evidence"
+  git archive HEAD -- .gitattributes .gitignore README.md app tests build.mjs loopback.mjs \
+    package-lock.json package.json start.mjs tsconfig.json | tar xf - -C "$root/work"
+  git archive HEAD -- ci/b1-quality.mjs ci/b1-regression | tar xf - --strip-components=1 -C "$root/quality"
+  phase b1-lock
+  node "$root/quality/b1-quality.mjs" lock "$root/work" >"$root/lock.log" 2>&1
+  cp "$root/work/package.json" "$root/work/package-lock.json" "$root/deps/"
+  image=mcr.microsoft.com/playwright:v1.56.1-noble@sha256:f1e7e01021efd65dd1a2c56064be399f3e4de00fd021ac561325f2bfbb2b837a
+  box=(docker run --rm --init --user "$(id -u):$(id -g)" --cap-drop=ALL
+    --security-opt=no-new-privileges --shm-size=512m --pids-limit=512
+    -e HOME=/tmp -e CI=true -e PLAYWRIGHT_BROWSERS_PATH=/browser -w /work)
+  phase b1-dependencies
+  docker pull "$image" >/dev/null
+  "${box[@]}" -v "$root/deps:/work" -v "$root/browser:/browser" "$image" sh -ec '
+    npm ci --ignore-scripts --no-audit --no-fund
+    node node_modules/playwright-core/cli.js install chromium
+  ' >/dev/null 2>&1
+  mv "$root/deps/node_modules" "$root/work/node_modules"
+  mkdir "$root/work/dist-basic" "$root/work/.compiled" "$root/work/.test-results"
+  box+=(--network=none -v "$root/work:/work:ro" -v "$root/browser:/browser:ro" -v "$root/quality:/quality:ro")
+  phase b1-light
+  "${box[@]}" -v "$root/work/.compiled:/work/.compiled" \
+    -v "$root/work/dist-basic:/work/dist-basic" "$image" node /quality/b1-quality.mjs light /work >"$root/light.log" 2>&1
+  phase b1-e2e
+  "${box[@]}" -v "$root/work/.test-results:/work/.test-results" -v "$root/evidence:/evidence" \
+    "$image" node /quality/b1-quality.mjs e2e /work /evidence >"$root/e2e.log" 2>&1
+  phase b1-complete
+  exit
+fi
+
+[[ ${1:-app} == app ]]
 root=$(mktemp -d)
 mkdir "$root/work" "$root/bridge"
 # Keep documentation out of the build, scripts and test containers.
