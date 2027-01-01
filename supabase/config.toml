@@ -1,0 +1,33 @@
+project_id = "field-lite-lab"
+[api]
+enabled = true
+port = 57481
+schemas = ["public"]
+extra_search_path = ["public", "extensions"]
+[db]
+port = 57482
+shadow_port = 57480
+major_version = 17
+[db.seed]
+enabled = false
+[studio]
+enabled = false
+[inbucket]
+enabled = true
+port = 57484
+[auth]
+enabled = true
+site_url = "http://127.0.0.1:57490"
+jwt_expiry = 3600
+enable_signup = true
+[auth.email]
+enable_signup = true
+enable_confirmations = false
+[storage]
+enabled = true
+[analytics]
+enabled = false
+[edge_runtime]
+enabled = false
+[realtime]
+enabled = false
