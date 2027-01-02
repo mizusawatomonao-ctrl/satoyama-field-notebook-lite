@@ -30,6 +30,50 @@ if [[ ${1:-app} == b1 ]]; then
   box=(docker run --rm --init --user "$(id -u):$(id -g)" --cap-drop=ALL
     --security-opt=no-new-privileges --shm-size=512m --pids-limit=512
     -e HOME=/tmp -e CI=true -e PLAYWRIGHT_BROWSERS_PATH=/browser -w /work)
+  phase b1-sandbox-profile
+  # Use the upstream default matching this amd64 server. Only the offline
+  # browser container gets the additional Chromium namespace/chroot rules.
+  security_options=$(docker info --format '{{range .SecurityOptions}}{{println .}}{{end}}')
+  if ! grep -Fxq 'name=seccomp,profile=builtin' <<< "$security_options"; then
+    printf 'Expected Docker built-in seccomp profile\n' >&2
+    exit 1
+  fi
+  engine=$(docker version --format '{{.Server.Version}} {{.Server.GitCommit}} {{.Server.Arch}}')
+  case "$engine" in
+    '28.0.4 6430e49 amd64'|'28.0.4 6430e49a55babd9b8f4d08e70ecb2b68900770fe amd64')
+      seccomp_url='https://raw.githubusercontent.com/moby/moby/6430e49a55babd9b8f4d08e70ecb2b68900770fe/profiles/seccomp/default.json'
+      seccomp_sha='9c1025c88ccaa517b648da571961838744ea2137f176bfe6a48b21294cae9c76'
+      ;;
+    '29.7.2 6a43e3d amd64'|'29.7.2 6a43e3d5afddf4111da0f864bbc7cae5d7e95001 amd64')
+      seccomp_url='https://raw.githubusercontent.com/moby/moby/6a43e3d5afddf4111da0f864bbc7cae5d7e95001/vendor/github.com/moby/profiles/seccomp/default.json'
+      seccomp_sha='536529b665dd0972c37bfb569f5d4ac8a53592e7b00752bc39ff063ca9864c74'
+      ;;
+    *) printf 'Unsupported Docker server for the B1 sandbox profile\n' >&2; exit 1 ;;
+  esac
+  curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" \
+    --max-time 30 --output "$root/default-seccomp.json" "$seccomp_url"
+  printf '%s  %s\n' "$seccomp_sha" "$root/default-seccomp.json" | sha256sum --check --status
+  node - "$root/default-seccomp.json" "$root/b1-seccomp.json" <<'NODE'
+const fs = require('node:fs');
+const [source, destination] = process.argv.slice(2);
+const profile = JSON.parse(fs.readFileSync(source, 'utf8'));
+if (profile.defaultAction !== 'SCMP_ACT_ERRNO' || !Array.isArray(profile.syscalls)) {
+  throw new Error('Unexpected Docker seccomp base');
+}
+const exactArg = (name, value) => ({
+  names: [name],
+  action: 'SCMP_ACT_ALLOW',
+  args: [{ index: 0, value, op: 'SCMP_CMP_EQ' }],
+});
+profile.syscalls.push(
+  exactArg('unshare', 0x10000000),
+  exactArg('clone', 0x10000011),
+  exactArg('clone', 0x70000011),
+  exactArg('clone', 0x20000011),
+  { names: ['chroot'], action: 'SCMP_ACT_ALLOW' },
+);
+fs.writeFileSync(destination, JSON.stringify(profile));
+NODE
   phase b1-dependencies
   docker pull "$image" >/dev/null
   "${box[@]}" -v "$root/deps:/work" -v "$root/browser:/browser" "$image" sh -ec '
@@ -43,8 +87,17 @@ if [[ ${1:-app} == b1 ]]; then
   "${box[@]}" -v "$root/work/.compiled:/work/.compiled" \
     -v "$root/work/dist-basic:/work/dist-basic" "$image" node /quality/b1-quality.mjs light /work >"$root/light.log" 2>&1
   phase b1-e2e
-  "${box[@]}" -v "$root/work/.test-results:/work/.test-results" -v "$root/evidence:/evidence" \
-    "$image" node /quality/b1-quality.mjs e2e /work /evidence >"$root/e2e.log" 2>&1
+  "${box[@]}" --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=512m \
+    --security-opt "seccomp=$root/b1-seccomp.json" \
+    -v "$root/work/.test-results:/work/.test-results" -v "$root/evidence:/evidence" \
+    "$image" sh -ec '
+      browser=$(node -p "require(\"playwright-core\").chromium.executablePath()")
+      test "$browser" = /browser/chromium-1243/chrome-linux64/chrome
+      printf "%s  %s\n" 8c599d43aec53f2460a31ae2f4af6bd863f8258b34ff519564bc5d4726bfaa1e "$browser" |
+        sha256sum --check --status
+      B1_CHROMIUM_PATH="$browser" node /quality/b1-quality.mjs e2e /work /evidence
+    ' >"$root/e2e.log" 2>&1
+  grep -hEx 'B1-QUALITY (light|e2e) PASS|B1-REGRESSION (nojs|basic|faults|purge-r8|update|csp) PASS|B1-FEATURES PASS' "$root/light.log" "$root/e2e.log"
   phase b1-complete
   exit
 fi
