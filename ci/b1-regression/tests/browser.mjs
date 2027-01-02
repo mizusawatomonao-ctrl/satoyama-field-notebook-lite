@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { networkInterfaces } from "node:os";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { exercisePurge } from "./purge.mjs";
@@ -119,8 +120,28 @@ async function launch(offline) {
     console.log("B1 startup diagnostic", JSON.stringify({ ...startup, pageErrors: errors, requests: requests.length, serverDenials: serverRejects.length }));
     throw error;
   }
-  if(offline) assert(first.fromServiceWorker());
-  await page.waitForFunction(value => navigator.onLine === value,!offline);
+  if (offline) {
+    assert(first.fromServiceWorker());
+    await page.waitForFunction(() => !navigator.onLine);
+  } else {
+    const interfaces = Object.entries(networkInterfaces());
+    const loopbackOnly = process.platform === "linux" && interfaces.length === 1 &&
+      interfaces[0][0] === "lo" && interfaces[0][1].length > 0 &&
+      interfaces[0][1].every(address => address.internal);
+    if (loopbackOnly) {
+      // Loopback is excluded from Chromium's Linux online-link detection.
+      assert.equal(first.url(), origin + "/");
+      assert.equal(first.status(), 200);
+      assert.equal(first.fromServiceWorker(), false);
+      console.log("B1 isolated loopback setup", JSON.stringify({
+        navigatorOnline: await page.evaluate(() => navigator.onLine),
+        status: first.status(),
+        fromServiceWorker: first.fromServiceWorker(),
+      }));
+    } else {
+      await page.waitForFunction(() => navigator.onLine);
+    }
+  }
   operation(offline?"Offline profile ready":"Local setup complete");
 }
 
